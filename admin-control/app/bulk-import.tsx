@@ -14,20 +14,20 @@ function moduleCost(totalBytes:number,title:string){const mb=Math.max(1,Math.cei
 
 function parseMarkdownCourse(markdown:string){
  const meta=(key:string,fallback="")=>markdown.match(new RegExp("^\\*\\*"+key+":\\*\\*\\s*(.+)$","mi"))?.[1]?.trim()||fallback;
- const moduleMatches=[...markdown.matchAll(/^## Module \\d+:\\s*(.+)$/gm)];
+ const moduleMatches=[...markdown.matchAll(/^## Module \d+:\s*(.+)$/gm)];
  const modules=moduleMatches.map((match,index)=>{
   const start=(match.index||0)+match[0].length;
   const end=index+1<moduleMatches.length?(moduleMatches[index+1].index||markdown.length):markdown.length;
   const section=markdown.slice(start,end);
-  const lessonMatches=[...section.matchAll(/^### Lesson [\\d.]+:\\s*(.+)$/gm)];
-  const credit=Number(section.match(/\\*\\*Position:\\*\\*\\s*\\d+\\s*\\|\\s*\\*\\*Credit cost:\\*\\*\\s*(\\d+)/i)?.[1]||20);
+  const lessonMatches=[...section.matchAll(/^### Lesson [\d.]+:\s*(.+)$/gm)];
+  const credit=Number(section.match(/\*\*Position:\*\*\s*\d+\s*\|\s*\*\*Credit cost:\*\*\s*(\d+)/i)?.[1]||20);
   const lessons=lessonMatches.map((lesson,lessonIndex)=>{
    const bodyStart=(lesson.index||0)+lesson[0].length;
    const bodyEnd=lessonIndex+1<lessonMatches.length?(lessonMatches[lessonIndex+1].index||section.length):section.length;
    let body=section.slice(bodyStart,bodyEnd).trim();
-   const metadata=body.match(/^\\*\\*Position:\\*\\*[^\\n]*(?:\\n|$)/i);
-   const position=Number(metadata?.[0].match(/Position:\\*\\*\\s*(\\d+)/i)?.[1]||lessonIndex+1);
-   const cost=Number(metadata?.[0].match(/Credit cost:\\*\\*\\s*(\\d+)/i)?.[1]||0);
+   const metadata=body.match(/^\*\*Position:\*\*[^\n]*(?:\n|$)/i);
+   const position=Number(metadata?.[0].match(/Position:\*\*\s*(\d+)/i)?.[1]||lessonIndex+1);
+   const cost=Number(metadata?.[0].match(/Credit cost:\*\*\s*(\d+)/i)?.[1]||0);
    if(metadata)body=body.slice(metadata[0].length).trim();
    return {title:lesson[1].trim(),position,creditCost:cost,contentBody:body,description:"",kind:"text"};
   });
