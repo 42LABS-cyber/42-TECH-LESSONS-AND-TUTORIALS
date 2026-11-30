@@ -11,6 +11,31 @@ const defaults:Record<string,{price:number;category:string;level:string;descript
 };
 function cleanTitle(name:string){return name.replace(/\.pdf$/i,"").replace(/[_]+/g," ").replace(/\s+/g," ").trim()}
 function moduleCost(totalBytes:number,title:string){const mb=Math.max(1,Math.ceil(totalBytes/1048576));const advanced=/advanced|threat|emulation|red team|ethical hacking|penetration|buffer overflow|reverse/i.test(title);return Math.max(20,Math.min(1000,20+mb*10+(advanced?20:0)))}
+
+function parseMarkdownCourse(markdown:string){
+ const meta=(key:string,fallback="")=>markdown.match(new RegExp("^\\*\\*"+key+":\\*\\*\\s*(.+)$","mi"))?.[1]?.trim()||fallback;
+ const moduleMatches=[...markdown.matchAll(/^## Module \\d+:\\s*(.+)$/gm)];
+ const modules=moduleMatches.map((match,index)=>{
+  const start=(match.index||0)+match[0].length;
+  const end=index+1<moduleMatches.length?(moduleMatches[index+1].index||markdown.length):markdown.length;
+  const section=markdown.slice(start,end);
+  const lessonMatches=[...section.matchAll(/^### Lesson [\\d.]+:\\s*(.+)$/gm)];
+  const credit=Number(section.match(/\\*\\*Position:\\*\\*\\s*\\d+\\s*\\|\\s*\\*\\*Credit cost:\\*\\*\\s*(\\d+)/i)?.[1]||20);
+  const lessons=lessonMatches.map((lesson,lessonIndex)=>{
+   const bodyStart=(lesson.index||0)+lesson[0].length;
+   const bodyEnd=lessonIndex+1<lessonMatches.length?(lessonMatches[lessonIndex+1].index||section.length):section.length;
+   let body=section.slice(bodyStart,bodyEnd).trim();
+   const metadata=body.match(/^\\*\\*Position:\\*\\*[^\\n]*(?:\\n|$)/i);
+   const position=Number(metadata?.[0].match(/Position:\\*\\*\\s*(\\d+)/i)?.[1]||lessonIndex+1);
+   const cost=Number(metadata?.[0].match(/Credit cost:\\*\\*\\s*(\\d+)/i)?.[1]||0);
+   if(metadata)body=body.slice(metadata[0].length).trim();
+   return {title:lesson[1].trim(),position,creditCost:cost,contentBody:body,description:"",kind:"text"};
+  });
+  return {title:match[1].trim(),position:index+1,creditCost:Number.isFinite(credit)?credit:20,lessons};
+ });
+ return {title:meta("Course title"),category:meta("Category","Technology"),level:meta("Level","Beginner"),description:meta("Description"),price:Number(meta("Price","1").match(/[0-9.]+/)?.[0]||1),modules};
+}
+
 export default function BulkImport({token,courses,onDone,onNotice}:{token:string;courses:Course[];onDone:()=>void;onNotice:(s:string)=>void}){
  const [file,setFile]=useState<File|null>(null),[busy,setBusy]=useState(false),[progress,setProgress]=useState(0),[status,setStatus]=useState(""),[report,setReport]=useState<string[]>([]),[prices,setPrices]=useState<Record<string,string>>({});
  useEffect(()=>setPrices(Object.fromEntries(courses.map(c=>[c.id,String(c.price)]))),[courses]);
@@ -20,7 +45,34 @@ export default function BulkImport({token,courses,onDone,onNotice}:{token:string
  async function run(){
   if(!file)return;setBusy(true);setProgress(0);setReport([]);const logs:string[]=[];let imported=0,skipped=0,failed=0;
   try{
-   const zip=await JSZip.loadAsync(file);const entries=Object.values(zip.files).filter(x=>!x.dir&&x.name.toLowerCase().endsWith(".pdf")&&x.name.split("/").length>=3);
+   const zip=await JSZip.loadAsync(file);
+   const markdownFiles=Object.values(zip.files).filter(x=>!x.dir&&x.name.toLowerCase().endsWith(".md"));
+   if(markdownFiles.length){
+    const catalog=[...courses];const total=markdownFiles.length;let completed=0;
+    for(const entry of markdownFiles){
+     try{
+      const parsed=parseMarkdownCourse(await entry.async("string"));
+      if(!parsed.title||!parsed.modules.length)throw new Error("Course title or modules are missing in "+entry.name);
+      let course=catalog.find(c=>c.title.toLowerCase()===parsed.title.toLowerCase());
+      if(!course){const made=await api("admin/courses",{title:parsed.title,description:parsed.description,category:parsed.category,level:parsed.level,price:Math.min(10,Math.max(1,parsed.price)),published:true});course=made.course;catalog.push(course);logs.push("Created course: "+course.title)}
+      const moduleCache=new Map<string,any>();
+      for(const modData of parsed.modules){
+       let mod=moduleCache.get(modData.title)||course.modules?.find((m:any)=>m.title.toLowerCase()===modData.title.toLowerCase());
+       if(!mod){const made=await api("admin/modules",{courseId:course.id,title:modData.title,position:modData.position,creditCost:Math.max(20,modData.creditCost)});mod=made.module;moduleCache.set(modData.title,mod);logs.push("Created module: "+modData.title)}
+       const existing=new Set((mod.lessons||[]).map((l:any)=>String(l.title).toLowerCase()));
+       for(const lesson of modData.lessons){
+        if(existing.has(lesson.title.toLowerCase())){skipped++;continue}
+        await api("admin/lessons",{courseId:course.id,moduleId:mod.id,title:lesson.title,description:lesson.description,contentBody:lesson.contentBody,kind:"text",position:lesson.position,status:"PUBLISHED"});
+        imported++;existing.add(lesson.title.toLowerCase());
+       }
+      }
+      logs.push("Imported "+parsed.modules.reduce((n:number,m:any)=>n+m.lessons.length,0)+" lessons from "+entry.name);
+     }catch(e:any){failed++;logs.push("FAILED: "+entry.name+" — "+e.message)}
+     completed++;setProgress(Math.round(completed/total*100));
+    }
+    setReport(logs);const summary="Course-content import finished: "+imported+" lessons added, "+skipped+" duplicates skipped, "+failed+" files failed. Existing course prices and student records were preserved.";setStatus(summary);onNotice(summary);onDone();return;
+   }
+   const entries=Object.values(zip.files).filter(x=>!x.dir&&x.name.toLowerCase().endsWith(".pdf")&&x.name.split("/").length>=3);
    const grouped=new Map<string,{course:string;module:string;files:any[];bytes:number}>();
    for(const entry of entries){const parts=entry.name.split("/");const course=parts[0],module=parts[1],name=parts.slice(2).join("/");if(!course||!module||!name)continue;const key=course+"|||"+module;const item=grouped.get(key)||{course,module,files:[],bytes:0};item.files.push({entry,name});item.bytes+=(entry as any)._data?.uncompressedSize||0;grouped.set(key,item)}
    const catalog=[...courses];const moduleMap=new Map<string,any>();
@@ -47,5 +99,5 @@ export default function BulkImport({token,courses,onDone,onNotice}:{token:string
   }catch(e:any){setStatus("Import stopped: "+e.message);setReport(logs);onNotice("Import stopped: "+e.message)}
   finally{setBusy(false)}
  }
- return <div className="panel"><div className="panel-head"><h3>Bulk import curated course ZIP</h3><span>PDF ONLY · DRAFT MODE</span></div><p className="muted">Choose the curated Course1-0 ZIP. The importer creates course modules, sets credit costs based on module size and level (minimum 20), uploads PDFs to private course storage and creates draft lessons. Existing monthly prices are preserved; new Linux and ACCA courses start at $3 and $5 per month respectively. You can edit every course price in the panel below.</p><label className="upload-zone"><span>＋ Select curated ZIP archive</span><small>ZIP archive up to 500 MB. Only PDFs in course/module folders are imported.</small><input type="file" accept=".zip,application/zip" disabled={busy} onChange={e=>setFile(e.target.files?.[0]||null)}/></label>{file&&<div className="file-preview"><b>{file.name}</b><small>{(file.size/1024/1024).toFixed(1)} MB</small></div>}{busy&&<div className="upload-progress"><div style={{width:progress+"%"}}/><span>{progress}% processed</span></div>}<button className="primary" disabled={!file||busy} onClick={run}>{busy?"Uploading materials…":"Upload ZIP & import PDFs as draft lessons"}</button>{status&&<p className="muted">{status}</p>}{report.length>0&&<details><summary>Import log ({report.length} entries)</summary><div style={{maxHeight:220,overflow:"auto",fontSize:12}}>{report.map((x,i)=><p key={i}>{x}</p>)}</div></details>}<div style={{marginTop:22}}><div className="panel-head"><h3>Monthly course prices</h3><span>USD $1–$10 / MONTH</span></div>{courses.map(c=><div className="data-row" key={c.id}><div><b>{c.title}</b><small>Current price: ${Number(c.price).toFixed(2)} per month</small></div><input aria-label={"Monthly price for "+c.title} type="number" min="1" max="10" step="0.5" style={{width:100}} value={prices[c.id]??String(c.price)} onChange={e=>setPrices(v=>({...v,[c.id]:e.target.value}))}/><button type="button" onClick={()=>saveCoursePrice(c)}>Save price</button></div>)}</div></div>
+ return <div className="panel"><div className="panel-head"><h3>Bulk import curated course ZIP</h3><span>MARKDOWN LESSONS + PDF IMPORT</span></div><p className="muted">Choose the curated Course1-0 ZIP. The importer creates course modules, sets credit costs based on module size and level (minimum 20), uploads PDFs to private course storage and creates draft lessons. Existing monthly prices are preserved; new Linux and ACCA courses start at $3 and $5 per month respectively. You can edit every course price in the panel below.</p><label className="upload-zone"><span>＋ Select curated ZIP archive</span><small>ZIP archive up to 500 MB. Supports course lesson Markdown files or PDFs arranged in course/module folders.</small><input type="file" accept=".zip,application/zip" disabled={busy} onChange={e=>setFile(e.target.files?.[0]||null)}/></label>{file&&<div className="file-preview"><b>{file.name}</b><small>{(file.size/1024/1024).toFixed(1)} MB</small></div>}{busy&&<div className="upload-progress"><div style={{width:progress+"%"}}/><span>{progress}% processed</span></div>}<button className="primary" disabled={!file||busy} onClick={run}>{busy?"Uploading materials…":"Upload ZIP & import course lessons / PDFs"}</button>{status&&<p className="muted">{status}</p>}{report.length>0&&<details><summary>Import log ({report.length} entries)</summary><div style={{maxHeight:220,overflow:"auto",fontSize:12}}>{report.map((x,i)=><p key={i}>{x}</p>)}</div></details>}<div style={{marginTop:22}}><div className="panel-head"><h3>Monthly course prices</h3><span>USD $1–$10 / MONTH</span></div>{courses.map(c=><div className="data-row" key={c.id}><div><b>{c.title}</b><small>Current price: ${Number(c.price).toFixed(2)} per month</small></div><input aria-label={"Monthly price for "+c.title} type="number" min="1" max="10" step="0.5" style={{width:100}} value={prices[c.id]??String(c.price)} onChange={e=>setPrices(v=>({...v,[c.id]:e.target.value}))}/><button type="button" onClick={()=>saveCoursePrice(c)}>Save price</button></div>)}</div></div>
 }
